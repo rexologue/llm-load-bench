@@ -5,7 +5,10 @@ metrics_url: "http://127.0.0.1:36999/metrics"
 model: "calls-model"
 api_key: null
 
+# File -> one common system prompt.
+# Directory -> pool of system prompts, picked round-robin (see system_glob).
 system_path: "./system.txt"
+# system_glob: "*.txt"             # only used when system_path is a directory
 messages_dir: "./messages"          # folder with 100+ *.json conversations
 output_jsonl: "./results/backend_bench.jsonl"
 overwrite_output: true

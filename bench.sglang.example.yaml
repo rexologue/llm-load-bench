@@ -4,7 +4,9 @@ metrics_url: "http://127.0.0.1:36999/metrics"
 model: "calls-model"
 api_key: null
 
+# File -> one common system prompt. Directory -> pool picked round-robin.
 system_path: "./system.txt"
+# system_glob: "*.txt"
 messages_dir: "./messages"
 output_jsonl: "./results/sglang_backend_bench.jsonl"
 overwrite_output: true

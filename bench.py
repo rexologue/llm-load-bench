@@ -1198,18 +1198,58 @@ class Dialogue:
 
 
 class MessageRepository:
-    def __init__(self, system_path: Optional[Path], messages_path: Path) -> None:
-        self.system_message = self._load_system(system_path)
+    def __init__(
+        self,
+        system_path: Optional[Path],
+        messages_path: Path,
+        system_glob: Optional[str] = None,
+    ) -> None:
+        self.system_files, self.system_messages = self._load_systems(system_path, system_glob)
         self.dialogues = self._load_dialogues(messages_path)
         if not self.dialogues:
             raise ValueError(f"No messages loaded from {messages_path}")
 
-    def _load_system(self, path: Optional[Path]) -> Optional[Dict[str, Any]]:
+    def _load_systems(
+        self,
+        path: Optional[Path],
+        glob_pattern: Optional[str],
+    ) -> Tuple[List[Path], List[Dict[str, Any]]]:
+        """Load one system prompt from a file, or a pool of them from a directory.
+
+        A directory lets a single benchmark cover several agent configurations at once:
+        files are sorted by name and picked round-robin, so no single system prompt
+        dominates the run.
+        """
         if not path:
-            return None
+            return [], []
         if not path.exists():
             raise FileNotFoundError(f"system_path not found: {path}")
-        return {"role": "system", "content": path.read_text(encoding="utf-8")}
+
+        if path.is_file():
+            return [path], [{"role": "system", "content": path.read_text(encoding="utf-8")}]
+
+        pattern = glob_pattern or "*"
+        files = sorted(p for p in path.glob(pattern) if p.is_file() and not p.name.startswith("."))
+        if not files:
+            raise ValueError(f"No system prompt files matched {pattern!r} in {path}")
+
+        used: List[Path] = []
+        messages: List[Dict[str, Any]] = []
+        for file in files:
+            try:
+                text = file.read_text(encoding="utf-8")
+            except Exception as exc:
+                print(f"[warn] skip system {file}: {exc}", file=sys.stderr)
+                continue
+            if not text.strip():
+                print(f"[warn] skip system {file}: empty", file=sys.stderr)
+                continue
+            used.append(file)
+            messages.append({"role": "system", "content": text})
+
+        if not messages:
+            raise ValueError(f"No usable system prompt loaded from {path}")
+        return used, messages
 
     def _load_dialogues(self, path: Path) -> List[Dialogue]:
         files: List[Path]
@@ -1233,10 +1273,28 @@ class MessageRepository:
                 print(f"[warn] skip {file}: {exc}", file=sys.stderr)
         return dialogues
 
-    def with_system(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        if self.system_message is None:
+    @property
+    def system_message(self) -> Optional[Dict[str, Any]]:
+        return self.system_messages[0] if self.system_messages else None
+
+    def system_at(self, index: int) -> Optional[Dict[str, Any]]:
+        """Round-robin pick from the system prompt pool."""
+        if not self.system_messages:
+            return None
+        return self.system_messages[index % len(self.system_messages)]
+
+    def system_ref(self, index: int) -> Tuple[Optional[int], Optional[str]]:
+        """Resolved (position, file name) of the system prompt used for this index."""
+        if not self.system_messages:
+            return None, None
+        pos = index % len(self.system_messages)
+        return pos, self.system_files[pos].name
+
+    def with_system(self, messages: List[Dict[str, Any]], system_index: int = 0) -> List[Dict[str, Any]]:
+        system_message = self.system_at(system_index)
+        if system_message is None:
             return list(messages)
-        return [copy.deepcopy(self.system_message)] + copy.deepcopy(messages)
+        return [copy.deepcopy(system_message)] + copy.deepcopy(messages)
 
 
 class TokenCounter:
@@ -1395,6 +1453,8 @@ class RequestSpec:
     mix_component: Optional[str] = None
     mix_component_mode: Optional[str] = None
     payload_override: Optional[Dict[str, Any]] = None
+    system_file: Optional[str] = None
+    system_index: Optional[int] = None
 
 
 def expand_runs(runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1456,13 +1516,17 @@ async def build_fixed_context_spec(
     target_tokens: int,
 ) -> RequestSpec:
     dialogue = repo.dialogues[dialogue_index % len(repo.dialogues)]
+    # Dialogues and system prompts rotate on the same counter but with independent
+    # periods, so a sweep covers combinations of both instead of pinning one system.
+    system_index = dialogue_index
+    system_pos, system_file = repo.system_ref(system_index)
 
     if not dialogue.messages:
         raise ValueError(f"Empty dialogue cannot be used for fixed_context: {dialogue.path}")
 
     def make_messages(dialogue_message_count: int) -> List[Dict[str, Any]]:
         repeated = repeated_dialogue_prefix(dialogue.messages, dialogue_message_count)
-        return repo.with_system(repeated)
+        return repo.with_system(repeated, system_index)
 
     # Find an upper bound that reaches target_tokens.
     # If the real dialogue is too short, we keep repeating it.
@@ -1505,6 +1569,8 @@ async def build_fixed_context_spec(
         prompt_tokens_est=best_tokens,
         target_tokens=target_tokens,
         target_reached=True,
+        system_file=system_file,
+        system_index=system_pos,
     )
 
 
@@ -1517,10 +1583,14 @@ async def build_dialog_replay_pool(
     pool: List[RequestSpec] = []
     allowed = set(request_after_roles or ["user"])
     for d_idx, dialogue in enumerate(repo.dialogues):
+        # One dialogue keeps one system prompt for all of its turns, otherwise
+        # consecutive turns would stop sharing a prefix and the mode would no longer
+        # reproduce a real call flow.
+        system_pos, system_file = repo.system_ref(d_idx)
         for i in range(1, len(dialogue.messages) + 1):
             if dialogue.messages[i - 1].get("role") not in allowed:
                 continue
-            messages = repo.with_system(dialogue.messages[:i])
+            messages = repo.with_system(dialogue.messages[:i], d_idx)
             tokens = await counter.count(messages)
             pool.append(
                 RequestSpec(
@@ -1533,6 +1603,8 @@ async def build_dialog_replay_pool(
                     message_count=len(messages),
                     prompt_tokens_est=tokens,
                     turn_index=i - 1,
+                    system_file=system_file,
+                    system_index=system_pos,
                 )
             )
     if not pool:
@@ -1721,6 +1793,7 @@ class RequestResult:
     mix_component_mode: Optional[str] = None
     usage_present: bool = False
     completion_from_usage: bool = False
+    system_file: Optional[str] = None
 
 
 def extract_usage(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1814,6 +1887,7 @@ async def send_chat_request(
                     message_count=spec.message_count,
                     mix_component=spec.mix_component,
                     mix_component_mode=spec.mix_component_mode,
+                    system_file=spec.system_file,
                 )
 
             async for line in resp.aiter_lines():
@@ -1899,6 +1973,7 @@ async def send_chat_request(
             message_count=spec.message_count,
             mix_component=spec.mix_component,
             mix_component_mode=spec.mix_component_mode,
+            system_file=spec.system_file,
             usage_present=usage_present,
             completion_from_usage=completion_from_usage,
         )
@@ -1925,6 +2000,7 @@ async def send_chat_request(
             message_count=spec.message_count,
             mix_component=spec.mix_component,
             mix_component_mode=spec.mix_component_mode,
+            system_file=spec.system_file,
         )
 
 
@@ -1990,6 +2066,7 @@ def summarize_recorder(results: List[RequestResult], duration_sec: float) -> Dic
     target_reached = [r.target_reached for r in results if r.target_reached is not None]
     component_counter = Counter((r.mix_component or "default") for r in results)
     component_mode_counter = Counter((r.mix_component_mode or "default") for r in results)
+    system_counter = Counter(r.system_file for r in results if r.system_file)
 
     # Token-accounting transparency: when usage is absent, completion_tokens (and
     # therefore TPOT and completion_tokens_per_sec) fall back to chunk counts and
@@ -2001,6 +2078,9 @@ def summarize_recorder(results: List[RequestResult], duration_sec: float) -> Dic
         "components": {
             "by_name": dict(component_counter),
             "by_mode": dict(component_mode_counter),
+        },
+        "systems": {
+            "by_file": dict(system_counter),
         },
         "requests": {
             "total": len(results),
@@ -2107,8 +2187,10 @@ async def run_benchmark(config: Dict[str, Any], config_path: Path) -> None:
         headers["Authorization"] = f"Bearer {api_key}"
 
     messages_path = Path(config.get("messages_dir") or config.get("messages_path") or "./messages")
-    system_path_raw = config.get("system_path")
+    system_path_raw = config.get("system_path") or config.get("system_dir")
     system_path = Path(system_path_raw) if system_path_raw else None
+    system_glob = config.get("system_glob")
+    system_glob = str(system_glob) if system_glob else None
 
     if not messages_path.is_absolute():
         messages_path = (config_path.parent / messages_path).resolve()
@@ -2142,7 +2224,7 @@ async def run_benchmark(config: Dict[str, Any], config_path: Path) -> None:
     limits = httpx.Limits(max_connections=None if connection_limit <= 0 else connection_limit, max_keepalive_connections=None if connection_limit <= 0 else connection_limit)
 
     async with httpx.AsyncClient(limits=limits, timeout=request_timeout_sec) as client:
-        repo = MessageRepository(system_path, messages_path)
+        repo = MessageRepository(system_path, messages_path, system_glob)
         tokenizer_cfg = config.get("tokenizer") or {}
         if "chat_template_kwargs" not in tokenizer_cfg:
             flattened_payload = flatten_payload_for_request(payload_global)
@@ -2151,6 +2233,11 @@ async def run_benchmark(config: Dict[str, Any], config_path: Path) -> None:
         counter = TokenCounter(client, base_url, model, headers, tokenizer_cfg)
 
         print(f"Loaded dialogues: {len(repo.dialogues)} from {messages_path}")
+        if repo.system_messages:
+            source = "pool" if len(repo.system_messages) > 1 else "file"
+            print(f"Loaded system prompts: {len(repo.system_messages)} ({source}) from {system_path}")
+        else:
+            print("Loaded system prompts: 0 (requests are sent without a system message)")
         print(f"Runs expanded: {len(runs)}")
         print(f"Output: {output_jsonl}")
 
@@ -2215,6 +2302,9 @@ async def run_benchmark(config: Dict[str, Any], config_path: Path) -> None:
                     "request_after_roles": run.get("request_after_roles"),
                     "messages_path": str(messages_path),
                     "system_path": str(system_path) if system_path else None,
+                    "system_glob": system_glob,
+                    "system_files": [f.name for f in repo.system_files],
+                    "systems_loaded": len(repo.system_messages),
                     "dialogues_loaded": len(repo.dialogues),
                     "payload": public_payload_meta(payload),
                     "tokenizer": counter.meta(),

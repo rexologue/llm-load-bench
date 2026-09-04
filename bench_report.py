@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import matplotlib
 
 matplotlib.use("Agg")
+import matplotlib.patheffects as mpe
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -232,14 +233,203 @@ def _fmt_tick(v: float) -> str:
     return str(int(v)) if float(v).is_integer() else f"{v:g}"
 
 
-def _annotate(ax, xs, ys, color, enabled: bool) -> None:
-    if not enabled or len(xs) > 8:
+###############################################################################
+# Value labels
+#
+# The curves here routinely span two orders of magnitude on one axis (30 ms at
+# concurrency 1, 3 s at concurrency 100), which flattens the low end into the
+# x-axis. Printing the number next to each point is what makes that range
+# readable again, so the labels have to survive being crowded:
+#   * adaptive precision, so a label is ~3 significant digits at any magnitude;
+#   * a white halo, so digits stay legible on top of gridlines and other curves;
+#   * per-x stacking, so series that overlap do not print on top of each other;
+#   * thinning on dense axes, keeping both endpoints.
+###############################################################################
+
+
+DUPLICATE_LABEL_COLOR = "#3d444d"   # series agree on the value -> print it once, neutral
+
+
+class ValueLabels:
+    """How to draw the small numbers next to points and bars."""
+
+    def __init__(self, enabled: bool, fontsize: int = 7, max_labels: int = 12) -> None:
+        self.enabled = bool(enabled)
+        self.fontsize = int(fontsize)
+        self.max_labels = int(max_labels)
+
+    def __bool__(self) -> bool:
+        return self.enabled
+
+
+def _fmt_value(v: float, sig: int = 3) -> str:
+    """Three significant digits at any magnitude, no trailing noise.
+
+    A fixed number of decimals cannot serve one axis: TPOT sits at 0.0198 s while
+    total tok/s sits at 47000. Scaling the precision to the magnitude keeps both
+    informative and short enough to read at 7pt.
+    """
+    if v is None or not math.isfinite(v):
+        return ""
+    a = abs(v)
+    if a == 0:
+        return "0"
+    if a >= 1000:
+        return f"{v:,.0f}".replace(",", "\u2009")   # thin space: 1 205
+    if a < 0.001:
+        return f"{v:.1e}"
+    decimals = max(0, sig - int(math.floor(math.log10(a))) - 1)
+    s = f"{v:.{decimals}f}"
+    return s.rstrip("0").rstrip(".") if "." in s else s
+
+
+def _label_indices(n: int, max_labels: int) -> List[int]:
+    """Evenly thin down to max_labels points, always keeping first and last."""
+    if n <= 0:
+        return []
+    if max_labels <= 0 or n <= max_labels:
+        return list(range(n))
+    step = math.ceil(n / max_labels)
+    idx = list(range(0, n, step))
+    if n - 1 not in idx:
+        idx.append(n - 1)
+    return idx
+
+
+def _axes_height_px(ax) -> float:
+    fig = ax.figure
+    return ax.get_position().height * fig.get_size_inches()[1] * fig.dpi
+
+
+def _place_value_labels(ax, series_points, cfg: ValueLabels) -> None:
+    """Label every series on one axis, de-overlapping labels that share an x.
+
+    series_points: [(color, xs, ys), ...] in axis data units.
+
+    Must run after the figure layout is final: offsets are computed from the
+    live data->pixel transform, so a later tight_layout would shift them.
+    """
+    if not cfg:
         return
-    for x, y in zip(xs, ys):
-        if y is None or (isinstance(y, float) and not math.isfinite(y)):
-            continue
-        ax.annotate(f"{y:.2f}", xy=(x, y), xytext=(0, 6), textcoords="offset points",
-                    ha="center", fontsize=7, color=color)
+
+    entries = []
+    for color, xs, ys in series_points:
+        for i in _label_indices(len(xs), cfg.max_labels):
+            x, y = xs[i], ys[i]
+            if x is None or y is None or not (math.isfinite(x) and math.isfinite(y)):
+                continue
+            text = _fmt_value(y)
+            if text:
+                entries.append({"x": x, "y": y, "color": color, "text": text})
+    if not entries:
+        return
+
+    fig = ax.figure
+    px_to_pt = 72.0 / fig.dpi
+    gap = cfg.fontsize * 1.25         # marker -> first label
+    step = cfg.fontsize * 1.5         # label -> label when stacked
+
+    groups: Dict[float, List[dict]] = {}
+    for e in entries:
+        groups.setdefault(round(e["x"], 12), []).append(e)
+
+    # Series that agree on a value print it once, in neutral grey. Three stacked
+    # copies of "1.00" is pure clutter, and it is exactly what success_rate or an
+    # idle errors/s column produces on every single x.
+    collapsed: List[dict] = []
+    for key, group in list(groups.items()):
+        by_text: Dict[str, List[dict]] = {}
+        for e in group:
+            by_text.setdefault(e["text"], []).append(e)
+        merged = []
+        for text, same in by_text.items():
+            if len(same) == 1:
+                merged.append(same[0])
+            else:
+                shared = dict(same[0])
+                shared["color"] = DUPLICATE_LABEL_COLOR
+                merged.append(shared)
+        groups[key] = merged
+        collapsed.extend(merged)
+    entries = collapsed
+
+    # Reserve headroom for the tallest stack so labels never ride over the title.
+    y0, y1 = ax.get_ylim()
+    span, ax_h = y1 - y0, _axes_height_px(ax)
+    if span > 0 and ax_h > 0:
+        need_px = (gap + step * max(len(g) for g in groups.values())) / px_to_pt
+        ax.set_ylim(y0, y1 + span * need_px / ax_h)
+
+    for group in groups.values():
+        # Stack bottom-up: the lowest label keeps the tight offset, each one
+        # above is pushed only as far as it takes to clear the label below it.
+        group.sort(key=lambda e: e["y"])
+        ys_pt = [ax.transData.transform((e["x"], e["y"]))[1] * px_to_pt for e in group]
+        placed: List[float] = []
+        for y_pt in ys_pt:
+            want = y_pt + gap
+            if placed and want < placed[-1] + step:
+                want = placed[-1] + step
+            placed.append(want)
+        for e, y_pt, target in zip(group, ys_pt, placed):
+            e["dy"] = target - y_pt
+
+    # A label centred on the first or last x hangs half outside the axes, so the
+    # edge columns get pushed inward instead.
+    inv_x = ax.transAxes.inverted()
+    for e in entries:
+        fx = inv_x.transform(ax.transData.transform((e["x"], e["y"])))[0]
+        if fx < 0.06:
+            e["ha"], e["dx"] = "left", 2.0
+        elif fx > 0.94:
+            e["ha"], e["dx"] = "right", -2.0
+        else:
+            e["ha"], e["dx"] = "center", 0.0
+
+    # The halo has to be thick enough to open a visible gutter where a curve runs
+    # under the digits; at 2pt the line still reads as a strikethrough.
+    halo = max(2.6, cfg.fontsize * 0.42)
+    for e in entries:
+        ax.annotate(
+            e["text"], xy=(e["x"], e["y"]), xytext=(e["dx"], e["dy"]),
+            textcoords="offset points", ha=e["ha"], va="bottom",
+            fontsize=cfg.fontsize, color=e["color"], zorder=6, annotation_clip=False,
+            path_effects=[mpe.withStroke(linewidth=halo, foreground="white", alpha=0.95)],
+        )
+
+    _reseat_legend(ax, entries)
+
+
+def _reseat_legend(ax, entries: List[dict]) -> None:
+    """Move the legend to whichever corner the labels left emptiest.
+
+    matplotlib's loc="best" only looks at lines and patches, so it happily parks
+    the legend on top of freshly added text. Re-place it once the labels exist.
+    """
+    if ax.get_legend() is None:
+        return
+    inv = ax.transAxes.inverted()
+    pts = []
+    for e in entries:
+        px, py = ax.transData.transform((e["x"], e["y"]))
+        fx, fy = inv.transform((px, py + e["dy"] / (72.0 / ax.figure.dpi)))
+        pts.append((fx, fy))
+
+    corners = {
+        "upper left": (0.0, 0.45, 0.55, 1.05),
+        "upper right": (0.55, 0.45, 1.0, 1.05),
+        "lower left": (0.0, -0.05, 0.55, 0.55),
+        "lower right": (0.55, -0.05, 1.0, 0.55),
+    }
+    best = min(
+        corners,
+        key=lambda loc: sum(
+            1 for fx, fy in pts
+            if corners[loc][0] <= fx <= corners[loc][2] and corners[loc][1] <= fy <= corners[loc][3]
+        ),
+    )
+    leg = ax.legend(loc=best, fontsize=8, framealpha=0.95)
+    leg.set_zorder(7)
 
 
 def plot_latency_family(series_frames, x_col, metric_key, metric_label, percentiles, style,
@@ -257,9 +447,11 @@ def plot_latency_family(series_frames, x_col, metric_key, metric_label, percenti
                     for x in pd.to_numeric(df[x_col], errors="coerce").dropna().tolist()})
 
     plotted = False
+    label_jobs: List[Tuple[Any, List[Tuple[Any, List[float], List[float]]]]] = []
     for idx, p in enumerate(percentiles):
         ax = axes[idx // ncols][idx % ncols]
         yc = f"recorder.{metric_key}_sec.{p}"
+        ax_points: List[Tuple[Any, List[float], List[float]]] = []
         for name, df in series_frames.items():
             if yc not in df.columns or x_col not in df.columns:
                 continue
@@ -272,7 +464,8 @@ def plot_latency_family(series_frames, x_col, metric_key, metric_label, percenti
             plotted = True
             ax.plot(sub[x_col], sub[yc], color=style.c(name), marker=style.m(name),
                     markersize=6, linewidth=2, label=name, zorder=3)
-            _annotate(ax, sub[x_col].tolist(), sub[yc].tolist(), style.c(name), annotate)
+            ax_points.append((style.c(name), sub[x_col].tolist(), sub[yc].tolist()))
+        label_jobs.append((ax, ax_points))
         ax.set_title(f"{metric_label} {p}")
         ax.set_xlabel(x_label)
         ax.set_ylabel(f"{metric_label}, {unit_name}")
@@ -291,6 +484,9 @@ def plot_latency_family(series_frames, x_col, metric_key, metric_label, percenti
         return False
     fig.suptitle(title, fontsize=14)
     fig.tight_layout(rect=(0, 0, 1, 0.95))
+    # After layout: label offsets are derived from the final data->pixel transform.
+    for ax, pts in label_jobs:
+        _place_value_labels(ax, pts, annotate)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=dpi)
     plt.close(fig)
@@ -309,8 +505,10 @@ def plot_scalar_panel(series_frames, x_col, columns, style, x_label, title, out_
                     for x in pd.to_numeric(df[x_col], errors="coerce").dropna().tolist()})
 
     plotted = False
+    label_jobs: List[Tuple[Any, List[Tuple[Any, List[float], List[float]]]]] = []
     for idx, (col, lbl) in enumerate(present):
         ax = axes[idx // ncols][idx % ncols]
+        ax_points: List[Tuple[Any, List[float], List[float]]] = []
         for name, df in series_frames.items():
             if col not in df.columns or x_col not in df.columns:
                 continue
@@ -323,7 +521,8 @@ def plot_scalar_panel(series_frames, x_col, columns, style, x_label, title, out_
             plotted = True
             ax.plot(sub[x_col], sub[col], color=style.c(name), marker=style.m(name),
                     markersize=6, linewidth=2, label=name, zorder=3)
-            _annotate(ax, sub[x_col].tolist(), sub[col].tolist(), style.c(name), annotate)
+            ax_points.append((style.c(name), sub[x_col].tolist(), sub[col].tolist()))
+        label_jobs.append((ax, ax_points))
         ax.set_title(lbl)
         ax.set_xlabel(x_label)
         ax.set_ylabel(lbl)
@@ -342,13 +541,15 @@ def plot_scalar_panel(series_frames, x_col, columns, style, x_label, title, out_
         return False
     fig.suptitle(title, fontsize=14)
     fig.tight_layout(rect=(0, 0, 1, 0.95))
+    for ax, pts in label_jobs:
+        _place_value_labels(ax, pts, annotate)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=dpi)
     plt.close(fig)
     return True
 
 
-def plot_bars(df, columns, style, title, out_path, dpi=130) -> bool:
+def plot_bars(df, columns, style, title, out_path, dpi=130, annotate=None) -> bool:
     present = [(c, l) for c, l in columns if c in df.columns and pd.to_numeric(df[c], errors="coerce").notna().any()]
     if not present:
         return False
@@ -368,7 +569,15 @@ def plot_bars(df, columns, style, title, out_path, dpi=130) -> bool:
         if not vals:
             ax.axis("off"); continue
         plotted = True
-        ax.bar(range(len(vals)), vals, color=colors)
+        bars = ax.bar(range(len(vals)), vals, color=colors)
+        if annotate:
+            # Bars have no crowding problem, so the value goes straight on top.
+            ax.margins(y=0.14)
+            for rect, v in zip(bars, vals):
+                ax.annotate(_fmt_value(v), xy=(rect.get_x() + rect.get_width() / 2, v),
+                            xytext=(0, 2), textcoords="offset points",
+                            ha="center", va="bottom", fontsize=annotate.fontsize,
+                            color="#222222", annotation_clip=False)
         ax.set_xticks(range(len(vals)))
         ax.set_xticklabels(names, rotation=30, ha="right", fontsize=8)
         ax.set_title(lbl)
@@ -458,7 +667,8 @@ def render_profile(profile_df, profile_name, style, out_dir, percentiles, annota
     bar_cols = [(f"recorder.{k}_sec.p95", f"{lbl} p95") for k, lbl in LATENCY_METRICS.items()]
     bar_cols += SCALAR_PANELS["throughput"] + SCALAR_PANELS["reliability"]
     p = pout / "summary_bars.png"
-    if plot_bars(profile_df, bar_cols, style, f"{profile_name} · single point", p, dpi):
+    if plot_bars(profile_df, bar_cols, style, f"{profile_name} · single point", p, dpi,
+                 annotate=annotate):
         entries.append(_entry(profile_name, "bars", p, None))
 
 
@@ -694,7 +904,14 @@ def main() -> None:
     ap.add_argument("--out-dir", default="./plots")
     ap.add_argument("--labels", default=None, help="JSON mapping {file_stem: display_name}")
     ap.add_argument("--percentiles", nargs="+", default=["p50", "p95", "p99", "mean"])
-    ap.add_argument("--annotate", action="store_true")
+    ap.add_argument("--annotate", action="store_true",
+                    help="Print the value next to every point/bar. Worth it when a curve "
+                         "spans orders of magnitude and the low end flattens into the axis.")
+    ap.add_argument("--annotate-fontsize", type=int, default=7,
+                    help="Value label size in pt (default 7)")
+    ap.add_argument("--annotate-max-labels", type=int, default=12,
+                    help="Per series and per subplot, label at most this many points, "
+                         "thinning evenly but always keeping both ends. 0 = label all.")
     ap.add_argument("--dpi", type=int, default=130)
     ap.add_argument("--html", action="store_true", help="Also build a Confluence-ready HTML page")
     ap.add_argument("--html-img", choices=["embed", "link"], default="embed",
@@ -715,13 +932,14 @@ def main() -> None:
     pcol = profile_column(df)
     df = coerce_numeric(df, [c for c in [COL_CONCURRENCY, COL_TARGET, "meta.concurrency"] if c in df.columns])
     style = SeriesStyle(df["series"].unique().tolist())
+    labels_cfg = ValueLabels(args.annotate, args.annotate_fontsize, args.annotate_max_labels)
 
     entries: List[dict] = []
     profiles = [p for p in df[pcol].dropna().unique()]
     print(f"\nProfiles found: {profiles}")
     for prof in profiles:
         prof_df = df[df[pcol] == prof].dropna(axis=1, how="all")
-        render_profile(prof_df, str(prof), style, out_dir, args.percentiles, args.annotate, args.dpi, entries)
+        render_profile(prof_df, str(prof), style, out_dir, args.percentiles, labels_cfg, args.dpi, entries)
 
     summary = build_summary(df)
     out_dir.mkdir(parents=True, exist_ok=True)

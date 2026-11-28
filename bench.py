@@ -767,14 +767,14 @@ BACKEND_METRICS = {
         # Latency histograms.
         "ttft": ["sglang:time_to_first_token_seconds"],
         "itl": ["sglang:inter_token_latency_seconds"],
-        "tpot": ["sglang:time_per_output_token_seconds"],
+        "tpot": ["sglang:time_per_output_token_seconds", "sglang:request_time_per_output_token_seconds"],
         "e2e": ["sglang:e2e_request_latency_seconds"],
         "queue": ["sglang:queue_time_seconds"],
         "per_stage": ["sglang:per_stage_req_latency_seconds"],
 
         # Request token histograms. Names differ across builds; keep fallbacks.
-        "request_prompt_tokens": ["sglang:request_prompt_tokens", "sglang:prompt_tokens"],
-        "request_generation_tokens": ["sglang:request_generation_tokens", "sglang:generation_tokens"],
+        "request_prompt_tokens": ["sglang:request_prompt_tokens", "sglang:prompt_tokens", "sglang:prompt_tokens_histogram"],
+        "request_generation_tokens": ["sglang:request_generation_tokens", "sglang:generation_tokens", "sglang:generation_tokens_histogram"],
     },
 }
 

@@ -1437,3 +1437,7 @@ erl_crash.dump
 
 *real.yaml
 
+
+# Benchmark data and run records (artifacts/records/<run>/{run.jsonl,config.yaml}) — never track
+artifacts/
+data_for_bench/

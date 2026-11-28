@@ -8,7 +8,7 @@ api_key: null
 system_path: "./system.txt"
 # system_glob: "*.txt"
 messages_dir: "./messages"
-output_jsonl: "./results/sglang_backend_bench.jsonl"
+output_jsonl: "./artifacts/records/<model>.<N>x<gpu>.sglang/run.jsonl"   # one folder per run, put a copy of this config next to it
 overwrite_output: true
 
 request_timeout_sec: 300

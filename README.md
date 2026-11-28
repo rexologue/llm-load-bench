@@ -40,6 +40,7 @@ vLLM и SGLang к одному набору полей — так что рез�
   - [backend](#блок-backend)
 - [Cache hit rate](#cache-hit-rate)
 - [Разбор результатов вручную](#разбор-результатов-вручную)
+- [Записи прогонов: artifacts/](#записи-прогонов-artifacts)
 
 **Отчёты**
 
@@ -92,13 +93,7 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-`requirements.txt` покрывает только runner: `httpx` (async HTTP + streaming) и `PyYAML` (конфиг).
-
-**`bench_report.py` требует дополнительно**, и в `requirements.txt` этого нет:
-
-```bash
-pip install matplotlib numpy pandas
-```
+`requirements.txt` покрывает runner (`httpx`, `PyYAML`) и `bench_report.py` (`numpy`, `pandas`, `matplotlib`).
 
 `confluence_publish.py` обходится тем же `httpx`, что и runner.
 
@@ -218,7 +213,7 @@ python bench.py --config bench.sglang.example.yaml   # SGLang
 Loaded dialogues: 120 from /path/to/messages
 Loaded system prompts: 3 (pool) from /path/to/systems
 Runs expanded: 63
-Output: /path/to/results/backend_bench.jsonl
+Output: /path/to/artifacts/records/qwen3.5-35b-a3b.1x6000pro.vllm/run.jsonl
 
 [1/63] ctx_sweep_ctx7000_c1: mode=fixed_context concurrency=1 total_requests=100
   progress 20/100 ok=20 errors=0
@@ -254,7 +249,7 @@ api_key: null                                   # если задан → Author
 system_path: "./system.txt"       # либо директория: "./systems"
 # system_glob: "*.txt"
 messages_dir: "./messages"
-output_jsonl: "./results/backend_bench.jsonl"
+output_jsonl: "./artifacts/records/qwen3.5-35b-a3b.1x6000pro.vllm/run.jsonl"
 overwrite_output: true
 ```
 
@@ -874,21 +869,21 @@ jq -r '[.meta.run_name,
         .recorder.tpot_sec.p95,
         .recorder.e2e_sec.p95,
         .recorder.throughput.completion_tokens_per_sec,
-        .backend.cache.hit_rate] | @tsv' results/backend_bench.jsonl | column -t
+        .backend.cache.hit_rate] | @tsv' artifacts/records/<run>/run.jsonl | column -t
 ```
 
 ```bash
 # Где начались ошибки или вытеснения
 jq -r 'select(.recorder.requests.error > 0 or (.backend.scheduler.preemptions_delta // 0) > 0)
        | [.meta.run_name, .recorder.requests.error, .backend.scheduler.preemptions_delta] | @tsv' \
-  results/backend_bench.jsonl
+  artifacts/records/<run>/run.jsonl
 ```
 
 ```bash
 # Где токены посчитаны приблизительно
 jq -r 'select(.recorder.token_accounting.completion_from_usage_rate < 1.0)
        | [.meta.run_name, .recorder.token_accounting.completion_from_usage_rate] | @tsv' \
-  results/backend_bench.jsonl
+  artifacts/records/<run>/run.jsonl
 ```
 
 ```bash
@@ -896,7 +891,7 @@ jq -r 'select(.recorder.token_accounting.completion_from_usage_rate < 1.0)
 jq -r '[.meta.run_name,
         .recorder.ttft_sec.p95,
         .backend.ttft_sec.p95,
-        .backend.queue_sec.p95] | @tsv' results/backend_bench.jsonl | column -t
+        .backend.queue_sec.p95] | @tsv' artifacts/records/<run>/run.jsonl | column -t
 ```
 
 На что смотреть в первую очередь:
@@ -912,15 +907,39 @@ jq -r '[.meta.run_name,
 
 ---
 
+## Записи прогонов: artifacts/
+
+Всё, что не код, лежит в `artifacts/` (в git не попадает):
+
+```
+artifacts/
+  data_for_bench.zip                         данные бенча (системные промпты, диалоги)
+  records/<run>/run.jsonl                    результат прогона (строка на профиль)
+  records/<run>/config.yaml                  конфиг, с которым он запущен (output_jsonl: ./run.jsonl)
+```
+
+Имя прогона: `<model>[-<quant>].<N>x<gpu>.<engine>[.<variant>]`, например
+`gigachat4-37b-a4b-fp8.1x6000pro.sglang`, `qwen3.5-35b-a3b.2x4090.vllm`,
+`qwen3.5-fp8.2x5090.vllm.legacy-nocache`. Повторить прогон: `python bench.py artifacts/records/<run>/config.yaml`
+(поправив `base_url` и пути к данным под свою машину).
+
+`legacy-*` — прогоны весны 2026 старой версией runner'а (другой набор профилей: `fixed_prod`,
+`cold_start_storm`, `long_tail`, `mixed_realistic`, `ramp_mixed`, ...). Они сконвертированы в текущий формат
+JSONL: в исходниках были только сводки по профилю, поэтому нет p90 и части полей `meta`; исходная строка целиком
+лежит в блоке `legacy`. Сравнивать их стоит между собой, а не с прогонами call-center-набора.
+
+---
+
 ## `bench_report.py` — графики
 
 ```bash
-python bench_report.py --reports-dir ./results --out-dir ./plots --labels labels.json
+python bench_report.py --reports-dir ./artifacts/records --out-dir ./plots --labels labels.json   # все прогоны
+python bench_report.py --runs artifacts/records/<runA> artifacts/records/<runB> --out-dir ./plots   # выбранные
 ```
 
-**Один `*.jsonl` в `--reports-dir` = одна серия (линия) на каждом графике.** Так и делается
-сравнение движков: прогнали vLLM → один файл, SGLang → второй, положили рядом. Имя серии
-берётся из имени файла; переопределяется через `--labels` (формат см. `labels.example.json`):
+**Один прогон = одна серия (линия) на каждом графике.** Так и делается сравнение движков: прогнали vLLM →
+одна папка прогона, SGLang → вторая. Имя серии — имя папки прогона (или файла, если в `--reports-dir`
+лежат плоские `*.jsonl`); переопределяется через `--labels` (формат см. `labels.example.json`):
 
 ```json
 {
@@ -967,7 +986,7 @@ concurrency=1 и 3 секунды при concurrency=100. Низкий коне�
 значение рядом с каждой точкой и каждым столбцом:
 
 ```bash
-python bench_report.py --reports-dir ./results --out-dir ./plots --annotate
+python bench_report.py --reports-dir ./artifacts/records --out-dir ./plots --annotate
 ```
 
 | Флаг | По умолчанию | Смысл |
@@ -1003,7 +1022,7 @@ TPOT / ITL / Throughput / Reliability), ячейки которой ведут �
 **(Обратно)** над каждым графиком.
 
 ```bash
-python bench_report.py --reports-dir ./results --out-dir ./plots --labels labels.json --html
+python bench_report.py --reports-dir ./artifacts/records --out-dir ./plots --labels labels.json --html
 ```
 
 ### Проблема картинок — два режима
@@ -1021,7 +1040,7 @@ Confluence сопоставляет каждый `<img>` с **вложением
 
 ```bash
 # более лёгкая страница для больших sweep'ов
-python bench_report.py --reports-dir ./results --out-dir ./plots --html --html-img link --dpi 110
+python bench_report.py --reports-dir ./artifacts/records --out-dir ./plots --html --html-img link --dpi 110
 ```
 
 Прочие HTML-флаги: `--html-name confluence_report.html`, `--title "SGLang vs vLLM на 2x4090"`.
@@ -1037,7 +1056,7 @@ On-prem Confluence (Server / Data Center) вырезает `data:`-картин�
 
 ```bash
 # 1) собрать storage-format XML + плоские PNG для вложений
-python bench_report.py --reports-dir ./results --out-dir ./plots --labels labels.json \
+python bench_report.py --reports-dir ./artifacts/records --out-dir ./plots --labels labels.json \
     --confluence --title "SGLang vs vLLM на 2x4090"
 
 # 2) создать пустую страницу в UI, взять её числовой pageId, опубликовать:

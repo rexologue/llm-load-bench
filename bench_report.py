@@ -14,10 +14,11 @@ Plots tree:
       confluence_report.html        # when --html is passed
 
 Series (lines) come from report file names; override with --labels labels.json.
+A run folder (artifacts/records/<run>/ with run.jsonl + config.yaml) gives the series name <run>.
 
 Usage:
-    python bench_report.py --reports-dir ./results --out-dir ./plots
-    python bench_report.py --reports-dir ./results --out-dir ./plots \
+    python bench_report.py --reports-dir ./artifacts/records --out-dir ./plots      # every run
+    python bench_report.py --runs artifacts/records/<runA> artifacts/records/<runB> --out-dir ./plots \
         --labels labels.json --html --html-img embed
 """
 
@@ -80,10 +81,27 @@ def prettify_stem(stem: str) -> str:
     return name.replace("_", " ").strip()
 
 
-def load_reports(reports_dir: Path, labels: Dict[str, str]) -> pd.DataFrame:
-    files = sorted(reports_dir.glob("*.jsonl"))
+def report_files(paths: List[Path]) -> List[Path]:
+    """A *.jsonl file, a run folder with run.jsonl, or a folder of either (flat *.jsonl or */run.jsonl)."""
+    files: List[Path] = []
+    for p in paths:
+        if p.is_file():
+            files.append(p)
+        elif (p / "run.jsonl").is_file():
+            files.append(p / "run.jsonl")
+        else:
+            files += sorted(p.glob("*.jsonl")) + sorted(p.glob("*/run.jsonl"))
+    return files
+
+
+def series_stem(file: Path) -> str:
+    return file.parent.name if file.name == "run.jsonl" else file.stem
+
+
+def load_reports(paths: List[Path], labels: Dict[str, str]) -> pd.DataFrame:
+    files = report_files(paths)
     if not files:
-        raise FileNotFoundError(f"No *.jsonl files found in {reports_dir}")
+        raise FileNotFoundError(f"No *.jsonl files found in {', '.join(map(str, paths))}")
 
     frames: List[pd.DataFrame] = []
     for file in files:
@@ -92,11 +110,11 @@ def load_reports(reports_dir: Path, labels: Dict[str, str]) -> pd.DataFrame:
             print(f"[warn] {file.name}: no rows", file=sys.stderr)
             continue
         df = pd.DataFrame(rows)
-        stem = file.stem
+        stem = series_stem(file)
         df["series"] = labels.get(stem, prettify_stem(stem))
         df["series_file"] = stem
         frames.append(df)
-        print(f"[load] {file.name}: {len(df)} rows -> series='{df['series'].iloc[0]}'")
+        print(f"[load] {stem}: {len(df)} rows -> series='{df['series'].iloc[0]}'")
 
     if not frames:
         raise ValueError("All report files were empty")
@@ -900,7 +918,9 @@ def build_confluence_storage(entries: List[dict], out_dir: Path, title: str,
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Aggregate benchmark JSONL reports, plot, and build Confluence output")
-    ap.add_argument("--reports-dir", required=True)
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--reports-dir", help="folder with *.jsonl reports or run folders (*/run.jsonl)")
+    src.add_argument("--runs", nargs="+", help="run folders (with run.jsonl) or *.jsonl files")
     ap.add_argument("--out-dir", default="./plots")
     ap.add_argument("--labels", default=None, help="JSON mapping {file_stem: display_name}")
     ap.add_argument("--percentiles", nargs="+", default=["p50", "p95", "p99", "mean"])
@@ -924,11 +944,11 @@ def main() -> None:
     ap.add_argument("--title", default="LLM serving benchmark")
     args = ap.parse_args()
 
-    reports_dir = Path(args.reports_dir).resolve()
+    sources = [Path(p).resolve() for p in (args.runs or [args.reports_dir])]
     out_dir = Path(args.out_dir).resolve()
     labels = json.loads(Path(args.labels).read_text(encoding="utf-8")) if args.labels else {}
 
-    df = load_reports(reports_dir, labels)
+    df = load_reports(sources, labels)
     pcol = profile_column(df)
     df = coerce_numeric(df, [c for c in [COL_CONCURRENCY, COL_TARGET, "meta.concurrency"] if c in df.columns])
     style = SeriesStyle(df["series"].unique().tolist())

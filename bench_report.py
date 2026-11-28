@@ -20,6 +20,8 @@ Usage:
     python bench_report.py --reports-dir ./artifacts/records --out-dir ./plots      # every run
     python bench_report.py --runs artifacts/records/<runA> artifacts/records/<runB> --out-dir ./plots \
         --labels labels.json --html --html-img embed
+
+--runs takes several run folders after one flag (`--runs A B C`); repeating the flag adds to the list.
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ import matplotlib.patheffects as mpe
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from tqdm import tqdm
 
 
 ###############################################################################
@@ -91,7 +94,8 @@ def report_files(paths: List[Path]) -> List[Path]:
             files.append(p / "run.jsonl")
         else:
             files += sorted(p.glob("*.jsonl")) + sorted(p.glob("*/run.jsonl"))
-    return files
+    seen = set()
+    return [f for f in files if not (f.resolve() in seen or seen.add(f.resolve()))]
 
 
 def series_stem(file: Path) -> str:
@@ -632,13 +636,34 @@ def _entry(profile, kind, path, concurrency=None):
             "concurrency": c, "anchor": anchor, "path": Path(path)}
 
 
-def render_profile(profile_df, profile_name, style, out_dir, percentiles, annotate, dpi, entries) -> None:
+def profile_layout(profile_df):
+    """-> (case, conc_col, target_col, concurrencies) — which figures a profile gets (see render_profile)."""
     has_target = COL_TARGET in profile_df.columns and pd.to_numeric(profile_df[COL_TARGET], errors="coerce").notna().any()
     conc_col = _first_present(profile_df, [COL_CONCURRENCY, "meta.concurrency"])
     target_col = COL_TARGET if has_target else None
     n_target = profile_df[target_col].nunique() if target_col else 0
     n_conc = profile_df[conc_col].nunique() if conc_col else 0
+    concs = sorted(int(c) for c in pd.to_numeric(profile_df[conc_col], errors="coerce").dropna().unique()) if conc_col else []
+    if target_col and n_target > 1 and conc_col and n_conc > 1:
+        return "A", conc_col, target_col, concs
+    if conc_col and n_conc > 1:
+        return "B", conc_col, target_col, concs
+    if target_col and n_target > 1:
+        return "C", conc_col, target_col, concs
+    return "D", conc_col, target_col, concs
+
+
+def planned_figures(profile_df) -> int:
+    """Figures render_profile attempts for this profile (a figure with no data is skipped but still counted)."""
+    case, _, _, concs = profile_layout(profile_df)
+    per_set = len(LATENCY_METRICS) + len(SCALAR_PANELS)
+    return {"A": per_set * len(concs), "B": per_set, "C": per_set, "D": 1}[case]
+
+
+def render_profile(profile_df, profile_name, style, out_dir, percentiles, annotate, dpi, entries, pbar=None) -> None:
+    case, conc_col, target_col, concs = profile_layout(profile_df)
     pout = out_dir / _safe(profile_name)
+    tick = pbar.update if pbar is not None else (lambda n=1: None)
 
     def latency_and_scalars(sf, x_col, x_label, title_suffix, fname_for, concurrency):
         for mkey, mlabel in LATENCY_METRICS.items():
@@ -646,11 +671,13 @@ def render_profile(profile_df, profile_name, style, out_dir, percentiles, annota
             if plot_latency_family(sf, x_col, mkey, mlabel, percentiles, style, x_label,
                                    f"{profile_name} · {mlabel}{title_suffix}", p, annotate, _log(x_col), dpi):
                 entries.append(_entry(profile_name, mkey, p, concurrency))
+            tick(1)
         for panel, cols in SCALAR_PANELS.items():
             p = fname_for(panel)
             if plot_scalar_panel(sf, x_col, cols, style, x_label,
                                  f"{profile_name} · {panel}{title_suffix}", p, annotate, _log(x_col), dpi):
                 entries.append(_entry(profile_name, panel, p, concurrency))
+            tick(1)
 
     def _log(x_col):
         vals = pd.to_numeric(profile_df[x_col], errors="coerce").dropna()
@@ -660,9 +687,8 @@ def render_profile(profile_df, profile_name, style, out_dir, percentiles, annota
         return ratio >= (8 if x_col == target_col else 16)
 
     # Case A: target_tokens AND concurrency both vary -> facet by concurrency, x=target.
-    if target_col and n_target > 1 and conc_col and n_conc > 1:
-        for c in sorted(pd.to_numeric(profile_df[conc_col], errors="coerce").dropna().unique()):
-            c = int(c)
+    if case == "A":
+        for c in concs:
             sub = profile_df[pd.to_numeric(profile_df[conc_col], errors="coerce") == c]
             sf = split_series(sub)
             latency_and_scalars(sf, target_col, "Context tokens", f" · concurrency={c}",
@@ -670,13 +696,13 @@ def render_profile(profile_df, profile_name, style, out_dir, percentiles, annota
         return
 
     # Case B: concurrency varies -> x=concurrency, one figure per metric.
-    if conc_col and n_conc > 1:
+    if case == "B":
         sf = split_series(profile_df)
         latency_and_scalars(sf, conc_col, "Concurrency", "", lambda k: pout / f"{k}.png", None)
         return
 
     # Case C: target varies, single concurrency -> x=target, one figure per metric.
-    if target_col and n_target > 1:
+    if case == "C":
         sf = split_series(profile_df)
         latency_and_scalars(sf, target_col, "Context tokens", "", lambda k: pout / f"{k}.png", None)
         return
@@ -688,6 +714,7 @@ def render_profile(profile_df, profile_name, style, out_dir, percentiles, annota
     if plot_bars(profile_df, bar_cols, style, f"{profile_name} · single point", p, dpi,
                  annotate=annotate):
         entries.append(_entry(profile_name, "bars", p, None))
+    tick(1)
 
 
 ###############################################################################
@@ -920,7 +947,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Aggregate benchmark JSONL reports, plot, and build Confluence output")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--reports-dir", help="folder with *.jsonl reports or run folders (*/run.jsonl)")
-    src.add_argument("--runs", nargs="+", help="run folders (with run.jsonl) or *.jsonl files")
+    src.add_argument("--runs", nargs="+", action="extend",
+                     help="run folders (with run.jsonl) or *.jsonl files; repeat or list several")
     ap.add_argument("--out-dir", default="./plots")
     ap.add_argument("--labels", default=None, help="JSON mapping {file_stem: display_name}")
     ap.add_argument("--percentiles", nargs="+", default=["p50", "p95", "p99", "mean"])
@@ -957,9 +985,12 @@ def main() -> None:
     entries: List[dict] = []
     profiles = [p for p in df[pcol].dropna().unique()]
     print(f"\nProfiles found: {profiles}")
-    for prof in profiles:
-        prof_df = df[df[pcol] == prof].dropna(axis=1, how="all")
-        render_profile(prof_df, str(prof), style, out_dir, args.percentiles, labels_cfg, args.dpi, entries)
+    prof_dfs = [(str(prof), df[df[pcol] == prof].dropna(axis=1, how="all")) for prof in profiles]
+    with tqdm(total=sum(planned_figures(pdf) for _, pdf in prof_dfs), desc="figures", unit="fig",
+              dynamic_ncols=True) as pbar:
+        for prof, prof_df in prof_dfs:
+            pbar.set_postfix_str(prof)
+            render_profile(prof_df, prof, style, out_dir, args.percentiles, labels_cfg, args.dpi, entries, pbar)
 
     summary = build_summary(df)
     out_dir.mkdir(parents=True, exist_ok=True)

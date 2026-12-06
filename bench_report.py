@@ -419,39 +419,50 @@ def _place_value_labels(ax, series_points, cfg: ValueLabels) -> None:
             path_effects=[mpe.withStroke(linewidth=halo, foreground="white", alpha=0.95)],
         )
 
-    _reseat_legend(ax, entries)
 
 
-def _reseat_legend(ax, entries: List[dict]) -> None:
-    """Move the legend to whichever corner the labels left emptiest.
+PANEL_SIZE_IN = (9.0, 5.4)   # width, height of one line-plot panel
 
-    matplotlib's loc="best" only looks at lines and patches, so it happily parks
-    the legend on top of freshly added text. Re-place it once the labels exist.
+
+def _finish_line_figure(fig, axes, title: str) -> None:
+    """Title + one legend for the whole figure, then lay the panels out below them.
+
+    Per-panel legends cover data once there are 4-5 series (there is no empty
+    corner left), and they repeat the same entries in every panel anyway.
     """
-    if ax.get_legend() is None:
-        return
-    inv = ax.transAxes.inverted()
-    pts = []
-    for e in entries:
-        px, py = ax.transData.transform((e["x"], e["y"]))
-        fx, fy = inv.transform((px, py + e["dy"] / (72.0 / ax.figure.dpi)))
-        pts.append((fx, fy))
+    handles: Dict[str, Any] = {}
+    for ax in axes.flat:
+        for h, l in zip(*ax.get_legend_handles_labels()):
+            handles.setdefault(l, h)
 
-    corners = {
-        "upper left": (0.0, 0.45, 0.55, 1.05),
-        "upper right": (0.55, 0.45, 1.0, 1.05),
-        "lower left": (0.0, -0.05, 0.55, 0.55),
-        "lower right": (0.55, -0.05, 1.0, 0.55),
-    }
-    best = min(
-        corners,
-        key=lambda loc: sum(
-            1 for fx, fy in pts
-            if corners[loc][0] <= fx <= corners[loc][2] and corners[loc][1] <= fy <= corners[loc][3]
-        ),
-    )
-    leg = ax.legend(loc=best, fontsize=8, framealpha=0.95)
-    leg.set_zorder(7)
+    fig_w_px, fig_h_px = fig.get_size_inches() * fig.dpi
+    pad = 6.0 / fig_h_px                       # 6px gaps, in figure fraction
+    sup = fig.suptitle(title, fontsize=14, y=1.0 - pad, va="top")
+    sup.set_in_layout(False)   # its space is reserved via rect below; tight_layout would count it twice
+    renderer = fig.canvas.get_renderer()
+    top = 1.0 - pad - sup.get_window_extent(renderer).height / fig_h_px - pad
+
+    if handles:
+        def legend(ncol):
+            return fig.legend(list(handles.values()), list(handles.keys()), loc="upper center",
+                              bbox_to_anchor=(0.5, top), ncol=ncol, fontsize=10, frameon=False,
+                              handlelength=2.5, columnspacing=1.8)
+
+        # Fewest rows that fit the width, then spread the entries evenly over
+        # them (5 series in 2 rows -> 3+2, not 4+1).
+        n = len(handles)
+        for ncol in range(n, 0, -1):
+            leg = legend(ncol)
+            if leg.get_window_extent(renderer).width <= fig_w_px * 0.98 or ncol == 1:
+                break
+            leg.remove()
+        even = math.ceil(n / math.ceil(n / ncol))
+        if even != ncol:
+            leg.remove()
+            leg = legend(even)
+        top -= leg.get_window_extent(renderer).height / fig_h_px + pad
+
+    fig.tight_layout(rect=(0, 0, 1, top))
 
 
 def plot_latency_family(series_frames, x_col, metric_key, metric_label, percentiles, style,
@@ -464,7 +475,7 @@ def plot_latency_family(series_frames, x_col, metric_key, metric_label, percenti
 
     ncols = 2 if len(percentiles) > 1 else 1
     nrows = math.ceil(len(percentiles) / ncols)
-    fig, axes = plt.subplots(nrows=nrows, ncols=ncols, figsize=(7.5 * ncols, 4.2 * nrows), squeeze=False)
+    fig, axes = plt.subplots(nrows=nrows, ncols=ncols, figsize=(PANEL_SIZE_IN[0] * ncols, PANEL_SIZE_IN[1] * nrows), squeeze=False)
     x_all = sorted({x for df in series_frames.values()
                     for x in pd.to_numeric(df[x_col], errors="coerce").dropna().tolist()})
 
@@ -497,15 +508,13 @@ def plot_latency_family(series_frames, x_col, metric_key, metric_label, percenti
             ax.set_xticks(x_all)
             ax.set_xticklabels([_fmt_tick(v) for v in x_all])
         ax.grid(True, alpha=0.3)
-        ax.legend(fontsize=8)
 
     for e in range(len(percentiles), nrows * ncols):
         axes[e // ncols][e % ncols].axis("off")
     if not plotted:
         plt.close(fig)
         return False
-    fig.suptitle(title, fontsize=14)
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    _finish_line_figure(fig, axes, title)
     # After layout: label offsets are derived from the final data->pixel transform.
     for ax, pts in label_jobs:
         _place_value_labels(ax, pts, annotate)
@@ -522,7 +531,7 @@ def plot_scalar_panel(series_frames, x_col, columns, style, x_label, title, out_
         return False
     ncols = min(len(present), 2) if len(present) > 1 else 1
     nrows = math.ceil(len(present) / ncols)
-    fig, axes = plt.subplots(nrows=nrows, ncols=ncols, figsize=(7.5 * ncols, 4.2 * nrows), squeeze=False)
+    fig, axes = plt.subplots(nrows=nrows, ncols=ncols, figsize=(PANEL_SIZE_IN[0] * ncols, PANEL_SIZE_IN[1] * nrows), squeeze=False)
     x_all = sorted({x for df in series_frames.values()
                     for x in pd.to_numeric(df[x_col], errors="coerce").dropna().tolist()})
 
@@ -554,15 +563,13 @@ def plot_scalar_panel(series_frames, x_col, columns, style, x_label, title, out_
             ax.set_xticks(x_all)
             ax.set_xticklabels([_fmt_tick(v) for v in x_all])
         ax.grid(True, alpha=0.3)
-        ax.legend(fontsize=8)
 
     for e in range(len(present), nrows * ncols):
         axes[e // ncols][e % ncols].axis("off")
     if not plotted:
         plt.close(fig)
         return False
-    fig.suptitle(title, fontsize=14)
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
+    _finish_line_figure(fig, axes, title)
     for ax, pts in label_jobs:
         _place_value_labels(ax, pts, annotate)
     out_path.parent.mkdir(parents=True, exist_ok=True)
